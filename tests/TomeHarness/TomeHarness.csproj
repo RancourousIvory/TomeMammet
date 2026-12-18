@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Tome Mammet tests. "export" saves the sheets to tests/snapshot/gear.json from the installed game;
+       "live" checks the loader against the installed game; with no argument the planner tests run on the snapshot.
+       Exits 1 on a failed check. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <DefineConstants>$(DefineConstants);TOME_HARNESS</DefineConstants>
+    <DalamudLibPath>$(AppData)\XIVLauncher\addon\Hooks\dev\</DalamudLibPath>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\..\TomeMammet\Model.cs" />
+    <Compile Include="..\..\TomeMammet\GearLoader.cs" />
+    <Compile Include="..\..\TomeMammet\Planner.cs" />
+    <Compile Include="..\..\TomeMammet\Snapshot.cs" />
+    <Compile Include="..\..\TomeMammet\AllaganItems.cs" />
+    <Reference Include="Lumina"><HintPath>$(DalamudLibPath)Lumina.dll</HintPath></Reference>
+    <Reference Include="Lumina.Excel"><HintPath>$(DalamudLibPath)Lumina.Excel.dll</HintPath></Reference>
+  </ItemGroup>
+</Project>

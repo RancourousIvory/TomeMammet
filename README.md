@@ -30,6 +30,10 @@ A Dalamud plugin that plans what to buy with **Allagan Tomestones of Poetics** s
   - Check gear.
 - `/tomemammet recommend PLD 90` prints what the game's Recommend Gear should pick for that job at that level once the queue is bought.
 
+## Language support
+
+English game clients only, for now. Want another language? [Open an issue](https://github.com/RancourousIvory/TomeMammet/issues/new) and say which one you play in.
+
 ## Install
 
 Tome Mammet isn't in the official Dalamud plugin list. Add its custom repository instead:

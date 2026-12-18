@@ -158,6 +158,30 @@ static class Tests
         Check(Row(MakePlan(d, 85, ["PLD"], [new Owned(lv100.Id, Location.Armoury, "armoury chest")]), 90, Slot.Head, "Fending").State == RowState.Buy,
             "a level 100 piece doesn't cover level 90, whatever its item level");
 
+        // Gear with an equip level inside the band counts once the job can wear it.
+        var inBand = d.Items.Values.Where(g => g.Slot == Slot.Head && g.Level is > 90 and < 100 && g.ILvl >= top90 && GearData.Suits(g, pld)).OrderBy(g => g.Level).First();
+        Owned[] hasInBand = [new(inBand.Id, Location.Armoury, "armoury chest")];
+        Check(Row(MakePlan(d, inBand.Level, ["PLD"], hasInBand), 90, Slot.Head, "Fending").State == RowState.Covered,
+            $"a level {inBand.Level} piece ({inBand.Name} i{inBand.ILvl}) covers the 90 slot for a level {inBand.Level} job");
+        Check(Row(MakePlan(d, inBand.Level - 1, ["PLD"], hasInBand), 90, Slot.Head, "Fending").State == RowState.Buy,
+            $"but not for a level {inBand.Level - 1} job, which can't wear it yet");
+        foreach (var band in new[] { 50, 60, 70, 80, 90 })
+            Check(d.Items.Values.Any(g => g.Level > band && g.Level < band + 10 && g.ILvl >= d.OffersAt(band).Min(x => x.Item.ILvl)), $"loader keeps gear with an equip level inside {band}-{band + 9}");
+
+        // Order by what can be worn soonest.
+        var spread = new Dictionary<string, int> { ["PLD"] = 52, ["WHM"] = 78 };
+        var near = MakePlan(d, 1, ["PLD", "WHM"], null, new PlanSettings { NearestFirst = true }, spread);
+        Check(near.Queue[0].LevelsAway == 0 && near.Queue.Zip(near.Queue.Skip(1)).All(x => x.First.LevelsAway <= x.Second.LevelsAway) && near.Queue.Last().Band == 90,
+            $"'soonest first' with jobs at 52 and 78: starts at {near.Queue[0].Band}, ends at {near.Queue.Last().Band}");
+        Check(MakePlan(d, 1, ["PLD", "WHM"], null, null, spread).Queue[0].Band == 90, "off: still 90 first");
+
+        // Limited jobs: only the band they're in.
+        if (d.Jobs.FirstOrDefault(j => j.Limited) is { } limited)
+            Check(Planner.NeedsBand(limited, 80, 80, s) && !Planner.NeedsBand(limited, 80, 90, s), $"{limited.Abbr} (limited) at 80 plans 80, not 90");
+
+        // The leveling earring is tracked but never planned around.
+        Check(d.Relevant(GearData.LevelingEarringId) && d.PoeticsCap == 2000, $"{d.LevelingEarring} is tracked; Poetics cap {d.PoeticsCap:N0}");
+
         // Stats: an intelligence ring can't stand in for a tank's.
         var castRing90 = Row(fresh, 90, Slot.Ring, "Casting").Item;
         var wrongStat = MakePlan(d, 85, ["PLD"], [new Owned(castRing90.Id, Location.Armoury, "a"), new Owned(castRing90.Id, Location.Armoury, "a")]);
@@ -210,15 +234,15 @@ static class Tests
         ulong[] AtItem(uint id, ulong category, ulong qty = 1) { var a = new ulong[25]; a[2] = id; a[3] = qty; a[21] = category; return a; }
         foreach (var (cat, label) in new[] { (AllaganItems.RetainerBags, "retainer Bob"), (AllaganItems.RetainerEquipped, "retainer Bob (wearing it)") })
         {
-            var got = AllaganItems.Retainer([AtItem(neck.Id, cat), AtItem(1, cat)], "Bob", d.Items).ToList();
+            var got = AllaganItems.Retainer([AtItem(neck.Id, cat), AtItem(1, cat)], "Bob", d.Relevant).ToList();
             var plan = MakePlan(d, 85, tanks, got);
             var row = Row(plan, 90, Slot.Neck, "Fending");
             Check(got.Count == 1 && row.State == RowState.Owned && row.CoveredJobs.All(c => c.By.Where == label) && !plan.Queue.Any(r => r.Item.Id == neck.Id),
                 $"Allagan Tools answer: {neck.Name} in {label} ticks off the 90 fending necklace");
         }
-        var glam = AllaganItems.Retainer([AtItem(neck.Id, 10)], "Bob", d.Items).Concat(AllaganItems.Saddlebag([AtItem(neck.Id, 10)], d.Items)).ToList();
+        var glam = AllaganItems.Retainer([AtItem(neck.Id, 10)], "Bob", d.Relevant).Concat(AllaganItems.Saddlebag([AtItem(neck.Id, 10)], d.Relevant)).ToList();
         Check(glam.Count == 0, "glamour dresser (category 10) pieces from Allagan Tools are ignored");
-        var saddleRings = AllaganItems.Saddlebag([AtItem(fendRing90.Id, AllaganItems.PremiumSaddleBags, 2)], d.Items).ToList();
+        var saddleRings = AllaganItems.Saddlebag([AtItem(fendRing90.Id, AllaganItems.PremiumSaddleBags, 2)], d.Relevant).ToList();
         Check(saddleRings.Count == 2 && Row(MakePlan(d, 85, ["PLD"], saddleRings), 90, Slot.Ring, "Fending").State == RowState.Owned,
             "a stack of 2 Poetics rings in the premium saddlebag covers both ring slots");
 

@@ -29,12 +29,11 @@ public class Configuration : IPluginConfiguration
 [Serializable]
 public class CharacterData
 {
-    /// <summary>Jobs marked "leveling". Null until first seen: then every unlocked job below the cap.</summary>
+    /// <summary>Jobs marked "leveling". Null until the first plan: then every unlocked job below the cap.</summary>
     public HashSet<uint>? Leveling;
 
     /// <summary>Saddlebag gear as last seen open (the game only loads it while the saddlebag is open).</summary>
     public List<uint> Saddlebag = new();
-    public DateTime? SaddlebagSeenUtc;
 
     /// <summary>Retainer gear as last seen (retainer id → item ids), for when Allagan Tools isn't there.</summary>
     public Dictionary<ulong, List<uint>> Retainers = new();

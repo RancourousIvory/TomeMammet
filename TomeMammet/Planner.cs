@@ -24,6 +24,12 @@ public sealed class PlanSettings
 
     /// <summary>Leave 50 and 60 pieces out of the buy queue when a raid drop of the same item level exists.</summary>
     public bool SkipFarmable { get; set; }
+
+    /// <summary>
+    /// Buy what your jobs can wear soonest first. Off (default): 90, then 80, then 70, then 60 and 50, whatever
+    /// level the jobs are at.
+    /// </summary>
+    public bool NearestFirst { get; set; }
 }
 
 public enum RowState { Buy, Owned, Covered }
@@ -33,9 +39,10 @@ public enum RowState { Buy, Owned, Covered }
 /// <param name="CoveredJobs">Jobs that would use it but already own something as good, with that piece.</param>
 /// <param name="Quantity">How many to buy (rings: up to 2).</param>
 /// <param name="Value">Job-levels of use: for each job that needs it, the levels left in the band.</param>
+/// <param name="LevelsAway">Levels until the first job that needs it can wear it (0: now).</param>
 /// <param name="FarmInstead">For 50/60: a non-tome, non-crafted piece of the same item level that would do (a raid drop).</param>
 public sealed record PlanRow(int Band, string Group, Offer Offer, GearItem Item, RowState State, int Quantity,
-    IReadOnlyList<JobInfo> Needs, IReadOnlyList<(JobInfo Job, Owned By, GearItem Piece)> CoveredJobs, int Value, GearItem? FarmInstead)
+    IReadOnlyList<JobInfo> Needs, IReadOnlyList<(JobInfo Job, Owned By, GearItem Piece)> CoveredJobs, int Value, int LevelsAway, GearItem? FarmInstead)
 {
     public int TotalCost => Offer.Cost * Quantity;
     public double ValuePerPoetic => TotalCost == 0 ? 0 : (double)Value / TotalCost;
@@ -48,14 +55,19 @@ public sealed class Plan
     /// <summary>Rows to buy, in the order to buy them.</summary>
     public List<PlanRow> Queue { get; } = new();
 
-    public int TotalCost => Queue.Sum(r => r.TotalCost);
-    public Dictionary<int, int> CostByBand => Queue.GroupBy(r => r.Band).ToDictionary(g => g.Key, g => g.Sum(r => r.TotalCost));
+    // Worked out once: the window asks for these every frame, and the queue doesn't change after Make.
+    private int? totalCost;
+    private Dictionary<int, int>? costByBand;
+    private Dictionary<Slot, int>? armouryUse;
+
+    public int TotalCost => totalCost ??= Queue.Sum(r => r.TotalCost);
+    public Dictionary<int, int> CostByBand => costByBand ??= Queue.GroupBy(r => r.Band).ToDictionary(g => g.Key, g => g.Sum(r => r.TotalCost));
 
     /// <summary>Bands someone needs but Poetics sells nothing for.</summary>
     public List<int> EmptyBands { get; } = new();
 
     /// <summary>Pieces the queue adds per armoury slot.</summary>
-    public Dictionary<Slot, int> ArmouryUse => Queue.GroupBy(r => r.Item.Slot).ToDictionary(g => g.Key, g => g.Sum(r => r.Quantity));
+    public Dictionary<Slot, int> ArmouryUse => armouryUse ??= Queue.GroupBy(r => r.Item.Slot).ToDictionary(g => g.Key, g => g.Sum(r => r.Quantity));
 
     /// <summary>The front of the queue you can afford now, in order, skipping what doesn't fit.</summary>
     public List<PlanRow> BuyNext(int poetics)
@@ -84,11 +96,20 @@ public static class Planner
             return false; // past the band
         if (!s.CurrentBand && from >= band)
             return false;
+        // The sheets don't say where a limited job's level cap is, so never plan further than the band it's in.
+        if (job.Limited && from < band)
+            return false;
         return band + 10 > job.StartLevel;
     }
 
     /// <summary>Levels a job will spend wearing this band's gear.</summary>
     public static int LevelsLeft(JobInfo job, int level, int band) => band + 10 - Math.Max(band, Math.Max(level, job.StartLevel));
+
+    /// <summary>
+    /// Highest equip level that can stand in for this band's Poetics pieces: the band itself, or the job's own level
+    /// once it's inside the band (a level 96 job can wear level 95 dungeon gear over level 90 pieces).
+    /// </summary>
+    public static int WearableUpTo(int level, int band) => level < band + 10 ? Math.Max(band, level) : band;
 
     public static Plan Make(GearData d, IReadOnlyDictionary<uint, int> levels, IReadOnlySet<uint> leveling, IReadOnlyList<Owned> owned, PlanSettings s)
     {
@@ -110,6 +131,8 @@ public static class Planner
             // Per offer: which jobs need it, which are covered and by what.
             var needs = new Dictionary<uint, (int Qty, List<JobInfo> Jobs, List<(JobInfo, Owned, GearItem)> Covered)>();
             foreach (var job in jobs)
+            {
+                var upTo = WearableUpTo(levels.GetValueOrDefault(job.Id), band);
                 foreach (var slot in slots)
                 {
                     var choices = offers.Where(x => x.Item.Slot == slot && GearData.Suits(x.Item, job)).ToList();
@@ -119,7 +142,7 @@ public static class Planner
                     var floor = s.TopTierOnly ? best.Item.ILvl : choices.Min(x => x.Item.ILvl);
 
                     var good = ownedItems
-                        .Where(x => x.Item.Slot == slot && x.Item.Level <= band && x.Item.ILvl >= floor && GearData.Suits(x.Item, job))
+                        .Where(x => x.Item.Slot == slot && x.Item.Level <= upTo && x.Item.ILvl >= floor && GearData.Suits(x.Item, job))
                         .OrderByDescending(x => x.Item.ILvl)
                         .ToList();
                     // Unique pieces count once however many copies you hold (you can't wear two unique rings).
@@ -137,20 +160,19 @@ public static class Planner
                     else
                         n.Covered.Add((job, good[0].Owned, good[0].Item));
                 }
+            }
 
             foreach (var (itemId, n) in needs)
             {
                 var (offer, item) = offers.First(x => x.Offer.ItemId == itemId);
                 var state = n.Jobs.Count == 0 ? (n.Covered.All(c => c.Item3.Id == itemId) ? RowState.Owned : RowState.Covered) : RowState.Buy;
                 var value = n.Jobs.Sum(j => LevelsLeft(j, levels.GetValueOrDefault(j.Id), band)) * n.Qty;
+                var away = n.Jobs.Select(j => Math.Max(0, band - Math.Max(levels.GetValueOrDefault(j.Id), j.StartLevel))).DefaultIfEmpty(0).Min();
                 GearItem? farm = null;
                 if (band <= 60)
-                    farm = d.Items.Values
-                        .Where(g => g.Slot == item.Slot && g.Level == band && g.ILvl >= item.ILvl && !d.TomeSold.Contains(g.Id) && !d.Crafted.Contains(g.Id)
-                                    && (n.Jobs.Count == 0 ? n.Covered.All(c => GearData.Suits(g, c.Item1)) : n.Jobs.All(j => GearData.Suits(g, j))))
-                        .OrderByDescending(g => g.ILvl).ThenBy(g => g.Id)
-                        .FirstOrDefault();
-                plan.Rows.Add(new PlanRow(band, d.GroupLabel(item), offer, item, state, n.Qty, n.Jobs, n.Covered, value, farm));
+                    farm = d.Drops(item.Slot, band).FirstOrDefault(g => g.ILvl >= item.ILvl
+                        && (n.Jobs.Count == 0 ? n.Covered.All(c => GearData.Suits(g, c.Item1)) : n.Jobs.All(j => GearData.Suits(g, j))));
+                plan.Rows.Add(new PlanRow(band, d.GroupLabel(item), offer, item, state, n.Qty, n.Jobs, n.Covered, value, away, farm));
             }
         }
 
@@ -164,7 +186,8 @@ public static class Planner
 
         plan.Queue.AddRange(plan.Rows
             .Where(r => r.State == RowState.Buy && !(s.SkipFarmable && r.FarmInstead != null))
-            .OrderBy(r => BandPriority(r.Band))
+            .OrderBy(r => s.NearestFirst ? r.LevelsAway : 0)
+            .ThenBy(r => BandPriority(r.Band))
             .ThenByDescending(r => r.ValuePerPoetic)
             .ThenByDescending(r => r.Needs.Count)
             .ThenBy(r => r.Item.Id));

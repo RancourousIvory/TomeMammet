@@ -51,19 +51,7 @@ public sealed unsafe class Ownership
         Scan(ArmouryTypes, Location.Armoury, "armoury chest", list);
         Scan(BagTypes, Location.Bags, "bags", list);
 
-        // Saddlebag: live when open, remembered otherwise.
-        var saddle = new List<Owned>();
-        if (Scan(SaddleTypes, Location.Saddlebag, "saddlebag", saddle))
-        {
-            var ids = saddle.Select(o => o.ItemId).OrderBy(x => x).ToList();
-            if (!ids.SequenceEqual(mem.Saddlebag))
-            {
-                mem.Saddlebag = ids;
-                mem.SaddlebagSeenUtc = DateTime.UtcNow;
-                config.Save();
-            }
-        }
-        RememberRetainer(mem);
+        Remember(mem);
 
         var useAt = config.UseAllaganTools && AllaganDoneUtc != null;
         if (useAt)
@@ -78,6 +66,34 @@ public sealed unsafe class Ownership
             }
         }
         return list;
+    }
+
+    /// <summary>
+    /// Note down the saddlebag and retainer gear the game has loaded right now (it only loads them while they're
+    /// open). Cheap: this runs on inventory changes even while the window is closed.
+    /// </summary>
+    public void Remember(CharacterData mem)
+    {
+        var saddle = new List<Owned>();
+        if (Scan(SaddleTypes, Location.Saddlebag, "saddlebag", saddle))
+        {
+            var ids = saddle.Select(o => o.ItemId).OrderBy(x => x).ToList();
+            if (!ids.SequenceEqual(mem.Saddlebag))
+            {
+                mem.Saddlebag = ids;
+                config.Save();
+            }
+        }
+        RememberRetainer(mem);
+    }
+
+    /// <summary>Forget what Allagan Tools said: it was about the character that just left.</summary>
+    public void Reset()
+    {
+        fromAllagan = new List<Owned>();
+        AllaganDoneUtc = null;
+        LastAskUtc = DateTime.MinValue;
+        AllaganStatus = "not asked yet";
     }
 
     /// <summary>Free and total slots per armoury chest page.</summary>
@@ -138,7 +154,7 @@ public sealed unsafe class Ownership
             for (var i = 0; i < c->Size; i++)
             {
                 var id = c->GetInventorySlot(i)->ItemId;
-                if (id != 0 && data.Items.ContainsKey(id))
+                if (id != 0 && data.Relevant(id))
                     into.Add(new Owned(id, loc, where));
             }
         }
@@ -152,15 +168,19 @@ public sealed unsafe class Ownership
         if (rm == null)
             return;
         var changed = false;
+        var active = rm->LastSelectedRetainerId;
+        var mine = false; // a leftover id from another character isn't in this character's list
         foreach (ref var r in rm->Retainers)
+        {
+            mine |= r.RetainerId != 0 && r.RetainerId == active;
             if (r.RetainerId != 0 && r.NameString.Length > 0 && config.RetainerNames.GetValueOrDefault(r.RetainerId) != r.NameString)
             {
                 config.RetainerNames[r.RetainerId] = r.NameString;
                 changed = true;
             }
-        var active = rm->LastSelectedRetainerId;
+        }
         var list = new List<Owned>();
-        if (active != 0 && Scan(RetainerTypes, Location.Retainer, "", list))
+        if (mine && Scan(RetainerTypes, Location.Retainer, "", list))
         {
             var ids = list.Select(o => o.ItemId).OrderBy(x => x).ToList();
             if (!mem.Retainers.TryGetValue(active, out var old) || !old.SequenceEqual(ids))
@@ -175,9 +195,8 @@ public sealed unsafe class Ownership
 
     /// <summary>
     /// Ask Allagan Tools for your saddlebags and every retainer: one call per retainer (GetCharacterItems), which
-    /// covers retainer bags, what retainers are wearing and what they have on the market board. Older Allagan
-    /// Tools without that call: falls back to counting each relevant item (bags and equipped categories).
-    /// Returns true when it got an answer.
+    /// covers retainer bags, what retainers are wearing and what they have on the market board. Without an answer
+    /// the plan goes back to what this plugin saw itself. Returns true when what counts as owned may have changed.
     /// </summary>
     public bool AskAllagan()
     {
@@ -185,75 +204,60 @@ public sealed unsafe class Ownership
         if (!config.UseAllaganTools)
             return false;
         var pi = Plugin.PluginInterface;
-        try
-        {
-            if (!pi.GetIpcSubscriber<bool>("AllaganTools.IsInitialized").InvokeFunc())
-            {
-                SetStatus("Allagan Tools isn't ready yet: retrying");
-                return false;
-            }
-        }
-        catch (Exception e)
-        {
-            SetStatus($"Allagan Tools isn't installed or enabled ({e.GetType().Name}): saddlebag and retainers are as last seen open");
-            return false;
-        }
-
         var me = Plugin.PlayerState.ContentId;
-        HashSet<ulong> retainerIds;
         try
         {
-            retainerIds = pi.GetIpcSubscriber<bool, HashSet<ulong>>("AllaganTools.GetCharactersOwnedByActive").InvokeFunc(false);
+            if (!pi.GetIpcSubscriber<bool>("AllaganTools.IsInitialized").InvokeFunc() || me == 0 || !SameCharacter(me))
+                return Failed("Allagan Tools isn't ready yet: retrying");
         }
         catch (Exception e)
         {
-            SetStatus($"Allagan Tools didn't list your retainers ({e.GetType().Name}): saddlebag and retainers are as last seen open");
-            return false;
+            return Failed($"Allagan Tools isn't installed or enabled ({e.GetType().Name})");
         }
 
         var found = new List<Owned>();
-        var how = "";
+        int retainers;
         try
         {
+            var retainerIds = pi.GetIpcSubscriber<bool, HashSet<ulong>>("AllaganTools.GetCharactersOwnedByActive").InvokeFunc(false);
             var items = pi.GetIpcSubscriber<ulong, HashSet<ulong[]>>("AllaganTools.GetCharacterItems");
-            found.AddRange(AllaganItems.Saddlebag(items.InvokeFunc(me), data.Items));
+            found.AddRange(AllaganItems.Saddlebag(items.InvokeFunc(me), data.Relevant));
             foreach (var rid in retainerIds)
-                found.AddRange(AllaganItems.Retainer(items.InvokeFunc(rid), config.RetainerNames.GetValueOrDefault(rid, "#" + (rid % 10000)), data.Items));
-            how = "per retainer";
+                found.AddRange(AllaganItems.Retainer(items.InvokeFunc(rid), config.RetainerNames.GetValueOrDefault(rid, "#" + (rid % 10000)), data.Relevant));
+            retainers = retainerIds.Count;
         }
         catch (Exception e)
         {
-            Plugin.Log.Information($"Tome Mammet: AllaganTools.GetCharacterItems failed ({e.GetType().Name}); counting item by item");
-            found.Clear();
-            try
-            {
-                var counts = pi.GetIpcSubscriber<uint, bool, uint[], bool, Dictionary<ulong, uint>>("AllaganTools.GetItemCountsByCharacter");
-                uint[] saddle = [(uint)AllaganItems.SaddleBags, (uint)AllaganItems.PremiumSaddleBags];
-                uint[] retainer = [(uint)AllaganItems.RetainerBags, (uint)AllaganItems.RetainerEquipped, (uint)AllaganItems.RetainerMarket];
-                foreach (var id in data.Items.Keys)
-                {
-                    foreach (var (who, n) in counts.InvokeFunc(id, true, saddle, false))
-                        if (who == me)
-                            for (var k = 0; k < n; k++)
-                                found.Add(new Owned(id, Location.Saddlebag, "saddlebag"));
-                    foreach (var (who, n) in counts.InvokeFunc(id, true, retainer, false))
-                        if (retainerIds.Contains(who))
-                            for (var k = 0; k < n; k++)
-                                found.Add(new Owned(id, Location.Retainer, "retainer " + config.RetainerNames.GetValueOrDefault(who, "#" + (who % 10000))));
-                }
-                how = "item by item";
-            }
-            catch (Exception e2)
-            {
-                SetStatus($"Allagan Tools didn't answer ({e2.GetType().Name}): saddlebag and retainers are as last seen open");
-                return false;
-            }
+            return Failed($"Allagan Tools didn't list your items ({e.GetType().Name}; an older version may need updating)");
         }
 
         fromAllagan = found;
         AllaganDoneUtc = DateTime.UtcNow;
-        SetStatus($"Allagan Tools ({how}): {retainerIds.Count} retainers, {found.Count(o => o.Location == Location.Retainer)} relevant retainer pieces, {found.Count(o => o.Location == Location.Saddlebag)} saddlebag pieces");
+        SetStatus($"Allagan Tools: {retainers} retainers, {found.Count(o => o.Location == Location.Retainer)} relevant retainer pieces, {found.Count(o => o.Location == Location.Saddlebag)} saddlebag pieces");
         return true;
+    }
+
+    /// <summary>Right after a character switch Allagan Tools can still be on the previous character.</summary>
+    private static bool SameCharacter(ulong me)
+    {
+        try
+        {
+            return Plugin.PluginInterface.GetIpcSubscriber<ulong?>("AllaganTools.CurrentCharacter").InvokeFunc() is not { } who || who == 0 || who == me;
+        }
+        catch (Exception)
+        {
+            return true; // this version can't say
+        }
+    }
+
+    /// <summary>No answer: drop the old one, so the status line says what the plan really uses.</summary>
+    private bool Failed(string why)
+    {
+        SetStatus(why + ". Saddlebag and retainers are as last seen open");
+        var had = AllaganDoneUtc != null;
+        fromAllagan = new List<Owned>();
+        AllaganDoneUtc = null;
+        return had;
     }
 
     private void SetStatus(string status)

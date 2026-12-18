@@ -4,7 +4,7 @@ Two checks, both reproducible. Re-run them after a patch (`export` first if the 
 
 ## 1. Planner tests on a saved sheet snapshot
 
-`tests/snapshot/gear.json` is the game data the plugin reads (Poetics offers, vendors, 4,681 relevant gear items, jobs), saved from game version **2026.11.25.0000.0000**. The tests run on it without the game:
+`tests/snapshot/gear.json` is the game data the plugin reads (Poetics offers, vendors, 8,197 relevant gear items, jobs), saved from game version **2026.11.25.0000.0000**. The tests run on it without the game:
 
 ```
 dotnet run -c Release --project tests/TomeHarness          # tests on the snapshot
@@ -12,13 +12,14 @@ dotnet run -c Release --project tests/TomeHarness -- live  # same tests on the i
 dotnet run -c Release --project tests/TomeHarness -- export # re-save the snapshot after a patch
 ```
 
-Result on 2026-12-15 (re-run after the earrings change): **all checks passed**, on the snapshot and on the live game. They cover:
+Result on 2026-12-18: **all checks passed**, on the snapshot and on the live game. They cover:
 
-- **Dedupe:** every band from 50 to 90 has 7 armor groups × 5 slots and 5 accessory groups × 4 slots at the top tier, and every job matches exactly one piece per slot. With every job at level 1 the plan is 50 pieces per band (not 21 jobs × 10 slots; no earrings) and 19,985 Poetics per band, 99,925 in total. With earrings turned on it's 55 pieces and 21,385 per band.
+- **Dedupe:** every band from 50 to 90 has 7 armor groups × 5 slots and 5 accessory groups × 4 slots at the top tier, and every job matches exactly one piece per slot. With every job at level 1 the plan is 50 rows per band (55 pieces, as rings are bought twice) (not 21 jobs × 10 slots; no earrings) and 19,985 Poetics per band, 99,925 in total. With earrings turned on it's 55 rows and 21,385 per band.
 - **Dominance:**
   - Owning the Poetics piece ticks it off.
   - A non-tome i635 raid piece (Voidmoon Circlet of Fending) covers all four tanks, and the plan shows where it's kept.
   - An i620 piece doesn't count, and neither does a level 100 piece at any item level.
+  - Gear with an equip level inside the band (91 to 99 for the 90 band) covers the slot once the job is high enough to wear it, and not before.
   - With "top tier only" on, i635 no longer covers 660.
   - Casting rings never cover a paladin.
   - Two copies of a non-unique ring cover both ring slots. A unique ring counts once.
@@ -26,8 +27,9 @@ Result on 2026-12-15 (re-run after the earrings change): **all checks passed**, 
   - PLD at 92 needs level 90 gear but not 80.
   - Gunbreaker starts at 60 and Pictomancer at 80, so earlier bands are skipped for them.
   - Turning off "current band" drops the band a job is already in.
+  - Limited jobs are planned only for the band they're in, because the sheets don't give their level cap.
 - **Queue:**
-  - Order is 90, then 80, then 70, then 60/50.
+  - Order is 90, then 80, then 70, then 60/50. With "soonest first" on, it starts with what the jobs can wear now.
   - Within a band, the most job-levels of use per Poetic comes first.
   - "Buy next" with 2,000 Poetics picks 6 pieces costing 1,960.
   - Armoury use for a fresh character is 50 rings and 35 heads.

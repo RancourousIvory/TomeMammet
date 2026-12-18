@@ -2,7 +2,7 @@
   "Author": "RancourousIvory",
   "Name": "Tome Mammet",
   "Punchline": "A Poetics shopping list for leveling: the fewest pieces that gear every job you're leveling.",
-  "Description": "Reads the Poetics vendors from the game data and the gear you already own (equipped, armoury chest, bags, saddlebags and, through Allagan Tools, retainers), then plans which Poetics pieces to buy so every job you're leveling has gear at levels 50, 60, 70, 80, 90 and 100. Pieces are planned per role group, not per job, and anything you already own at the same item level or better counts.",
+  "Description": "Reads the Poetics vendors from the game data and the gear you already own (equipped, armoury chest, bags, saddlebags and, through Allagan Tools, retainers), then plans which Poetics pieces to buy so every job you're leveling has gear at levels 50, 60, 70, 80 and 90. Pieces are planned per role group, not per job, and anything you already own at the same item level or better counts.",
   "ApplicableVersion": "any",
   "RepoUrl": "https://github.com/RancourousIvory/TomeMammet",
   "Tags": ["tomestones", "poetics", "gear", "leveling", "planner"]

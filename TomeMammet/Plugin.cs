@@ -37,6 +37,13 @@ public sealed unsafe class Plugin : IDalamudPlugin
     public List<Owned> Owned { get; private set; } = new();
     public Dictionary<uint, int> Levels { get; private set; } = new();
     public int Poetics { get; private set; }
+
+    /// <summary>Levels, gear and plan belong to the character that's logged in. False until the first read after a login.</summary>
+    public bool Ready { get; private set; }
+
+    /// <summary>The leveling earring is equipped, in the armoury, bags, saddlebag or on a retainer.</summary>
+    public bool HasLevelingEarring => Owned.Any(o => o.ItemId == GearData.LevelingEarringId);
+
     public Dictionary<Slot, (int Free, int Size)> Armoury { get; private set; } = new();
 
     private readonly WindowSystem windows = new("TomeMammet");
@@ -45,6 +52,8 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private DateTime lastRead = DateTime.MinValue;
     private bool readFailed;
     private bool wasOpen;
+    private ulong characterId;
+    private volatile bool disposed;
 
     public Plugin()
     {
@@ -58,14 +67,23 @@ public sealed unsafe class Plugin : IDalamudPlugin
             try
             {
                 var d = GearLoader.Load(new DalamudSheets(DataManager));
-                foreach (var p in d.Problems)
-                    Log.Warning($"Tome Mammet: {p}");
-                Owner = new Ownership(d, Config);
-                Data = d;
-                Request();
+                if (disposed)
+                    return;
+                Framework.RunOnFrameworkThread(() =>
+                {
+                    if (disposed)
+                        return;
+                    foreach (var p in d.Problems)
+                        Log.Warning($"Tome Mammet: {p}");
+                    Owner = new Ownership(d, Config);
+                    Data = d;
+                    Request();
+                });
             }
             catch (Exception e)
             {
+                if (disposed)
+                    return;
                 LoadError = e.Message;
                 Log.Error(e, "Tome Mammet: couldn't read the game data");
             }
@@ -76,29 +94,50 @@ public sealed unsafe class Plugin : IDalamudPlugin
             HelpMessage = "Open Tome Mammet. \"/tomemammet recommend <job> <level>\" lists what Recommend Gear should pick once the plan is bought.",
         });
         PluginInterface.UiBuilder.Draw += windows.Draw;
-        PluginInterface.UiBuilder.OpenMainUi += mainWindow.Toggle;
-        PluginInterface.UiBuilder.OpenConfigUi += mainWindow.Toggle;
+        PluginInterface.UiBuilder.OpenMainUi += OpenWindow;
+        PluginInterface.UiBuilder.OpenConfigUi += OpenWindow;
         Framework.Update += OnUpdate;
         ClientState.Login += Request;
+        ClientState.Logout += OnLogout;
         ClientState.LevelChanged += OnLevelChanged;
         GameInventory.InventoryChanged += OnInventoryChanged;
     }
 
     public void Dispose()
     {
+        disposed = true;
         GameInventory.InventoryChanged -= OnInventoryChanged;
         ClientState.LevelChanged -= OnLevelChanged;
         ClientState.Login -= Request;
+        ClientState.Logout -= OnLogout;
         Framework.Update -= OnUpdate;
         PluginInterface.UiBuilder.Draw -= windows.Draw;
-        PluginInterface.UiBuilder.OpenMainUi -= mainWindow.Toggle;
-        PluginInterface.UiBuilder.OpenConfigUi -= mainWindow.Toggle;
+        PluginInterface.UiBuilder.OpenMainUi -= OpenWindow;
+        PluginInterface.UiBuilder.OpenConfigUi -= OpenWindow;
         CommandManager.RemoveHandler(Command);
         windows.RemoveAllWindows();
         Config.Save();
     }
 
-    public CharacterData Character
+    private void OpenWindow() => mainWindow.IsOpen = true;
+
+    private void OnLogout(int type, int code) => Forget();
+
+    /// <summary>Drop everything that belongs to the character that just left.</summary>
+    private void Forget()
+    {
+        Ready = false;
+        characterId = 0;
+        Levels = new Dictionary<uint, int>();
+        Owned = new List<Owned>();
+        Armoury = new Dictionary<Slot, (int Free, int Size)>();
+        Plan = new Plan();
+        Poetics = 0;
+        Owner?.Reset();
+    }
+
+    /// <summary>The logged-in character's remembered state. Only ask once the game has loaded the character.</summary>
+    private CharacterData Character
     {
         get
         {
@@ -113,45 +152,39 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private void OnLevelChanged(uint classJobId, uint level) => Request();
     private void OnInventoryChanged(IReadOnlyCollection<Dalamud.Game.Inventory.InventoryEventArgTypes.InventoryEventArgs> events) => Request();
 
-    /// <summary>Jobs marked leveling; the first time, every unlocked job below the cap (limited jobs left out).</summary>
+    /// <summary>Jobs marked leveling. Filled in by <see cref="Refresh"/> the first time: every unlocked job below the cap (limited jobs left out).</summary>
     public HashSet<uint> Leveling
     {
-        get
-        {
-            var mem = Character;
-            if (mem.Leveling == null && Data != null && Levels.Count > 0)
-            {
-                mem.Leveling = Data.Jobs.Where(j => !j.Limited && Levels.GetValueOrDefault(j.Id) is > 0 and < 100).Select(j => j.Id).ToHashSet();
-                Config.Save();
-            }
-            return mem.Leveling ?? new HashSet<uint>();
-        }
+        get => Ready ? Character.Leveling ?? new HashSet<uint>() : new HashSet<uint>();
     }
 
     private void OnUpdate(IFramework framework)
     {
-        if (!ClientState.IsLoggedIn || Data == null || Owner == null)
+        if (!CharacterLoaded || Data == null || Owner == null)
             return;
         var now = DateTime.UtcNow;
+        var open = mainWindow.IsOpen;
+        var opened = open && !wasOpen;
+        wasOpen = open;
 
         // Allagan Tools: on window open, every 2 minutes while open, every 10 seconds until it answers.
-        if (mainWindow.IsOpen && Config.UseAllaganTools)
-        {
-            var stale = Owner.AllaganDoneUtc is not { } done || now - done > AllaganStale;
-            if ((!wasOpen || stale) && now - Owner.LastAskUtc > AllaganRetry && Owner.AskAllagan())
-                Request();
-        }
-        wasOpen = mainWindow.IsOpen;
+        if (open && Config.UseAllaganTools && Ready && (opened || AllaganIsStale) && now - Owner.LastAskUtc > AllaganRetry && Owner.AskAllagan())
+            Request();
 
         var due = pendingSince is { } since && now - since >= Debounce
-                  || mainWindow.IsOpen && now - lastRead >= Fallback;
+                  || open && (!Ready || now - lastRead >= Fallback) && now - lastRead >= Debounce
+                  || opened;
         if (!due)
             return;
         lastRead = now;
         pendingSince = null;
         try
         {
-            Refresh();
+            // Nobody is looking: only note down an open saddlebag or retainer. Opening the window plans again.
+            if (open)
+                Refresh();
+            else
+                Owner.Remember(Character);
             readFailed = false;
         }
         catch (Exception e)
@@ -162,10 +195,14 @@ public sealed unsafe class Plugin : IDalamudPlugin
         }
     }
 
-    /// <summary>Re-read levels, gear and Poetics, and re-plan. Game thread only.</summary>
+    private static bool CharacterLoaded => ClientState.IsLoggedIn && PlayerState.IsLoaded && PlayerState.ContentId != 0;
+
+    private bool AllaganIsStale => Owner?.AllaganDoneUtc is not { } done || DateTime.UtcNow - done > AllaganStale;
+
+    /// <summary>Re-read levels, gear and Poetics, and re-plan. Game thread only. Does nothing while the character isn't loaded.</summary>
     public void Refresh()
     {
-        if (Data == null || Owner == null)
+        if (Data == null || Owner == null || !CharacterLoaded)
             return;
         var ps = FFXIVClientStructs.FFXIV.Client.Game.UI.PlayerState.Instance();
         if (ps == null)
@@ -174,11 +211,25 @@ public sealed unsafe class Plugin : IDalamudPlugin
         foreach (var j in Data.Jobs)
             if (j.ExpIndex >= 0 && j.ExpIndex < ps->ClassJobLevels.Length)
                 levels[j.Id] = Math.Max(0, (int)ps->ClassJobLevels[j.ExpIndex]);
+        if (levels.Values.All(l => l == 0))
+            return; // every character has a combat class: the levels aren't in yet
+        if (characterId != PlayerState.ContentId)
+        {
+            Forget();
+            characterId = PlayerState.ContentId;
+        }
+        var mem = Character;
+        if (mem.Leveling == null)
+        {
+            mem.Leveling = Data.Jobs.Where(j => !j.Limited && levels.GetValueOrDefault(j.Id) is > 0 and < 100).Select(j => j.Id).ToHashSet();
+            Config.Save();
+        }
         Levels = levels;
-        Owned = Owner.Read(Character);
+        Owned = Owner.Read(mem);
         Poetics = Ownership.Poetics(Data.PoeticsItemId);
         Armoury = Ownership.ArmouryFree();
-        Plan = Planner.Make(Data, Levels, Leveling, Owned, Config.Plan);
+        Plan = Planner.Make(Data, Levels, mem.Leveling, Owned, Config.Plan);
+        Ready = true;
     }
 
     private void OnCommand(string command, string args)
@@ -189,15 +240,32 @@ public sealed unsafe class Plugin : IDalamudPlugin
             mainWindow.Toggle();
             return;
         }
-        if (parts[0].Equals("recommend", StringComparison.OrdinalIgnoreCase) && parts.Length >= 3 && Data != null)
+        if (parts[0].Equals("recommend", StringComparison.OrdinalIgnoreCase) && parts.Length >= 3)
         {
+            if (Data == null || Owner == null)
+            {
+                Chat.PrintError(LoadError.Length > 0 ? "Tome Mammet: couldn't read the game data: " + LoadError : "Tome Mammet: still reading the Poetics shops, try again in a moment.");
+                return;
+            }
+            if (!CharacterLoaded)
+            {
+                Chat.PrintError("Tome Mammet: log in to a character first.");
+                return;
+            }
             var job = Data.Job(parts[1]);
-            if (job == null || !int.TryParse(parts[2], out var level))
+            if (job == null || !int.TryParse(parts[2], out var level) || level is < 1 or > 100)
             {
                 Chat.PrintError("Tome Mammet: usage /tomemammet recommend <job abbreviation> <level>, e.g. /tomemammet recommend PLD 90");
                 return;
             }
             Refresh();
+            if (Ready && Config.UseAllaganTools && AllaganIsStale && Owner.AskAllagan())
+                Refresh();
+            if (!Ready)
+            {
+                Chat.PrintError("Tome Mammet: your character is still loading, try again in a moment.");
+                return;
+            }
             Chat.Print($"Tome Mammet: Recommend Gear for {job.Abbr} at {level}, once the queue is bought:");
             foreach (var line in RecommendLines(job, level))
                 Chat.Print("  " + line);
@@ -216,7 +284,9 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 continue;
             if (slot == Slot.Ears && !Config.Plan.Earrings)
             {
-                yield return "Earrings: Halone's Earring (not planned; it scales with your level)";
+                yield return HasLevelingEarring
+                    ? $"Earrings: {Data.LevelingEarring} (not planned; it scales with your level)"
+                    : $"Earrings: not planned, and {Data.LevelingEarring} wasn't found in your gear (tick \"Plan earrings too\" to plan them)";
                 continue;
             }
             var name = slot.Name() + (slot == Slot.Ring ? $" {index + 1}" : "");

@@ -15,7 +15,6 @@ public sealed class MainWindow : ThemedWindow
     private static readonly Vector4 Amber = MammetTheme.Warn;
     private static readonly Vector4 Grey = MammetTheme.Muted;
     private static readonly Vector4 Blue = MammetTheme.Info;
-    private const int PoeticsCap = 2000;
 
     private readonly Plugin plugin;
     private int checkJob;
@@ -31,6 +30,58 @@ public sealed class MainWindow : ThemedWindow
 
     private Plan P => plugin.Plan;
 
+    /// <summary>One group's block in the checklist.</summary>
+    private sealed record GroupView(string Key, string Label, bool Done, List<PlanRow> Rows);
+
+    /// <summary>One level's block in the checklist.</summary>
+    private sealed record BandView(int Band, string Label, List<GroupView> Groups);
+
+    // Text and grouping built from the plan. Rebuilt when the plan or the Poetics count changes, not every frame.
+    private Plan? viewPlan;
+    private int viewPoetics = -1;
+    private string planLine = "", planDetail = "", nextLine = "";
+    private bool canBuy;
+    private List<BandView> bandViews = new();
+
+    private (Plan Plan, uint Job, int Band)? recommendKey;
+    private List<string> recommendLines = new();
+
+    private void UpdateView()
+    {
+        var poetics = plugin.Poetics;
+        if (ReferenceEquals(viewPlan, P) && viewPoetics == poetics)
+            return;
+        viewPlan = P;
+        viewPoetics = poetics;
+        var cap = plugin.Data!.PoeticsCap;
+        var total = P.TotalCost;
+        var trips = (int)Math.Ceiling((double)Math.Max(0, total - poetics) / cap) + (poetics > 0 ? 1 : 0);
+        planLine = $"Plan: {P.Queue.Sum(r => r.Quantity)} pieces, {total:N0} Poetics";
+        planDetail = $"({string.Join(", ", P.CostByBand.OrderByDescending(kv => kv.Key).Select(kv => $"{kv.Key}: {kv.Value:N0}"))}) · at least {Math.Max(1, trips)} vendor trip(s) at the {cap:N0} cap";
+        var next = P.BuyNext(poetics);
+        canBuy = next.Count > 0;
+        nextLine = canBuy ? string.Join(" · ", next.Select(r => $"{Qty(r)}{r.Item.Name} ({r.TotalCost})")) + $"  — {next.Sum(r => r.TotalCost):N0} total"
+            : P.Queue.Count > 0 ? $"Next: {P.Queue[0].Item.Name} needs {P.Queue[0].TotalCost:N0} Poetics ({P.Queue[0].TotalCost - poetics:N0} more)."
+            : "";
+
+        bandViews = P.Rows.GroupBy(r => r.Band).OrderByDescending(g => g.Key).Select(b =>
+        {
+            var buy = b.Where(r => r.State == RowState.Buy).ToList();
+            var vendors = string.Join(" / ", b.Select(r => $"{r.Offer.Vendor}, {r.Offer.Place}").Distinct());
+            var label = $"Level {b.Key}  —  {(buy.Count == 0 ? "all covered" : $"{buy.Sum(r => r.Quantity)} to buy, {buy.Sum(r => r.TotalCost):N0} Poetics")}  ·  {vendors}###band{b.Key}";
+            var groups = b.GroupBy(r => (Kind: r.Item.Slot.IsWeapon() ? 2 : r.Item.Slot.IsAccessory() ? 1 : 0, r.Group))
+                .OrderBy(g => g.Key.Kind).ThenBy(g => g.Key.Group)
+                .Select(g =>
+                {
+                    var cost = g.Where(r => r.State == RowState.Buy).Sum(r => r.TotalCost);
+                    var kind = g.Key.Kind switch { 0 => "armor", 1 => "accessories", _ => "weapon" };
+                    var key = $"{b.Key}{g.Key.Kind}{g.Key.Group}";
+                    return new GroupView(key, $"{g.Key.Group} {kind}  ({(cost == 0 ? "done" : $"{cost:N0}")})###{key}", cost == 0, g.ToList());
+                }).ToList();
+            return new BandView(b.Key, label, groups);
+        }).ToList();
+    }
+
     public override void Draw()
     {
         if (plugin.Data == null)
@@ -43,6 +94,12 @@ public sealed class MainWindow : ThemedWindow
             ImGui.TextColored(Grey, "Log in to a character.");
             return;
         }
+        if (!plugin.Ready)
+        {
+            ImGui.TextColored(Grey, "Reading your character…");
+            return;
+        }
+        UpdateView();
         DrawHeader();
         if (!ImGui.BeginTabBar("tabs"))
             return;
@@ -58,41 +115,42 @@ public sealed class MainWindow : ThemedWindow
         if (!ImGui.BeginTabItem(name))
             return;
         ImGui.BeginChild("##" + name);
-        draw();
-        ImGui.EndChild();
-        ImGui.EndTabItem();
+        try
+        {
+            draw();
+        }
+        finally
+        {
+            ImGui.EndChild();
+            ImGui.EndTabItem();
+        }
     }
 
     private void DrawHeader()
     {
-        var total = P.TotalCost;
-        ImGui.TextUnformatted($"Poetics: {plugin.Poetics:N0} / {PoeticsCap:N0}");
+        ImGui.TextUnformatted($"Poetics: {plugin.Poetics:N0} / {plugin.Data!.PoeticsCap:N0}");
         ImGui.SameLine();
         ImGui.TextColored(Grey, "·");
         ImGui.SameLine();
-        if (total == 0)
+        if (P.Queue.Count == 0)
             ImGui.TextColored(Green, "Nothing left to buy for the jobs you're leveling.");
         else
         {
-            var trips = (int)Math.Ceiling((double)Math.Max(0, total - plugin.Poetics) / PoeticsCap) + (plugin.Poetics > 0 ? 1 : 0);
-            ImGui.TextUnformatted($"Plan: {P.Queue.Sum(r => r.Quantity)} pieces, {total:N0} Poetics");
+            ImGui.TextUnformatted(planLine);
             ImGui.SameLine();
-            ImGui.TextColored(Grey, $"({string.Join(", ", P.CostByBand.OrderByDescending(kv => kv.Key).Select(kv => $"{kv.Key}: {kv.Value:N0}"))}) · at least {Math.Max(1, trips)} vendor trip(s) at the 2,000 cap");
+            ImGui.TextColored(Grey, planDetail);
         }
 
-        var next = P.BuyNext(plugin.Poetics);
-        if (next.Count > 0)
+        if (canBuy)
         {
             ImGui.TextColored(Green, $"Buy next with your {plugin.Poetics:N0}:");
             ImGui.SameLine();
-            ImGui.TextWrapped(string.Join(" · ", next.Select(r => $"{Qty(r)}{r.Item.Name} ({r.TotalCost})")) + $"  — {next.Sum(r => r.TotalCost):N0} total");
+            ImGui.TextWrapped(nextLine);
         }
         else if (P.Queue.Count > 0)
-            ImGui.TextColored(Amber, $"Next: {P.Queue[0].Item.Name} needs {P.Queue[0].TotalCost:N0} Poetics ({P.Queue[0].TotalCost - plugin.Poetics:N0} more).");
+            ImGui.TextColored(Amber, nextLine);
 
-        if (P.EmptyBands.Count > 0)
-            ImGui.TextColored(Grey, $"Poetics sells no gear for level {string.Join(", ", P.EmptyBands)} in this patch.");
-        if (plugin.Owner != null)
+        if (plugin.Config.UseAllaganTools && plugin.Owner != null)
             ImGui.TextColored(Grey, plugin.Owner.AllaganStatus);
         ImGui.Separator();
     }
@@ -104,25 +162,18 @@ public sealed class MainWindow : ThemedWindow
         if (ImGui.Checkbox("Hide pieces you already have covered", ref plugin.Config.HideDone))
             plugin.Config.Save();
 
-        foreach (var band in P.Rows.Select(r => r.Band).Distinct().OrderByDescending(b => b))
+        foreach (var band in bandViews)
         {
-            var rows = P.Rows.Where(r => r.Band == band).ToList();
-            var buy = rows.Where(r => r.State == RowState.Buy).ToList();
-            var label = $"Level {band}  —  {(buy.Count == 0 ? "all covered" : $"{buy.Sum(r => r.Quantity)} to buy, {buy.Sum(r => r.TotalCost):N0} Poetics")}  ·  {rows[0].Offer.Vendor}, {rows[0].Offer.Place}";
-            if (!ImGui.CollapsingHeader(label + $"###band{band}", band >= 70 ? ImGuiTreeNodeFlags.DefaultOpen : ImGuiTreeNodeFlags.None))
+            if (!ImGui.CollapsingHeader(band.Label, band.Band >= 70 ? ImGuiTreeNodeFlags.DefaultOpen : ImGuiTreeNodeFlags.None))
                 continue;
             ImGui.Indent();
-            foreach (var group in rows.GroupBy(r => (Kind: r.Item.Slot.IsWeapon() ? 2 : r.Item.Slot.IsAccessory() ? 1 : 0, r.Group)).OrderBy(g => g.Key.Kind).ThenBy(g => g.Key.Group))
+            foreach (var group in band.Groups)
             {
-                var g = group.ToList();
-                var gBuy = g.Where(r => r.State == RowState.Buy).ToList();
-                if (plugin.Config.HideDone && gBuy.Count == 0)
+                if (plugin.Config.HideDone && group.Done)
                     continue;
-                var kind = group.Key.Kind switch { 0 => "armor", 1 => "accessories", _ => "weapon" };
-                var head = $"{group.Key.Group} {kind}  ({(gBuy.Count == 0 ? "done" : $"{gBuy.Sum(r => r.TotalCost):N0}")})";
-                if (!ImGui.TreeNodeEx(head + $"###{band}{group.Key.Kind}{group.Key.Group}", gBuy.Count > 0 ? ImGuiTreeNodeFlags.DefaultOpen : ImGuiTreeNodeFlags.None))
+                if (!ImGui.TreeNodeEx(group.Label, group.Done ? ImGuiTreeNodeFlags.None : ImGuiTreeNodeFlags.DefaultOpen))
                     continue;
-                DrawRows(g);
+                DrawRows(group.Rows);
                 ImGui.TreePop();
             }
             ImGui.Unindent();
@@ -184,7 +235,11 @@ public sealed class MainWindow : ThemedWindow
             ImGui.TextColored(Green, "Nothing to buy.");
             return;
         }
-        ImGui.TextColored(Grey, "Order: level 90, then 80, then 70, then 60 and 50; within a level, the most job-levels of use per Poetic first.");
+        ImGui.TextColored(Grey, plugin.Config.Plan.NearestFirst
+            ? "Order: what your jobs can wear soonest first; then the most job-levels of use per Poetic."
+            : "Order: level 90, then 80, then 70, then 60 and 50; within a level, the most job-levels of use per Poetic first.");
+        if (P.EmptyBands.Count > 0)
+            ImGui.TextColored(Grey, $"Poetics sells no gear for level {string.Join(", ", P.EmptyBands)} in this patch.");
 
         if (ImGui.BeginTable("queue", 7, ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.Borders))
         {
@@ -272,16 +327,20 @@ public sealed class MainWindow : ThemedWindow
         var weapons = s.Weapons;
         if (ImGui.Checkbox("Plan weapons too", ref weapons)) { s.Weapons = weapons; changed = true; }
         var earrings = s.Earrings;
-        if (ImGui.Checkbox("Plan earrings too (off: Halone's Earring covers every job while leveling)", ref earrings)) { s.Earrings = earrings; changed = true; }
+        if (ImGui.Checkbox($"Plan earrings too (off: {d.LevelingEarring} covers every job while leveling)", ref earrings)) { s.Earrings = earrings; changed = true; }
+        if (!s.Earrings && !plugin.HasLevelingEarring)
+            ImGui.TextColored(Amber, $"    {d.LevelingEarring} wasn't found in your gear. Tick this if you don't have it.");
         var current = s.CurrentBand;
         if (ImGui.Checkbox("Plan the level a job is already in (a 92 still wears 90 gear)", ref current)) { s.CurrentBand = current; changed = true; }
         var top = s.TopTierOnly;
         if (ImGui.Checkbox("Only the top Poetics tier counts (off: anything at the lowest Poetics item level of that level is enough)", ref top)) { s.TopTierOnly = top; changed = true; }
         var skip = s.SkipFarmable;
         if (ImGui.Checkbox("Leave 50/60 pieces a raid drop matches out of the buy queue", ref skip)) { s.SkipFarmable = skip; changed = true; }
+        var nearest = s.NearestFirst;
+        if (ImGui.Checkbox("Buy what your jobs can wear soonest first (off: level 90 gear first, then 80, 70, 60 and 50)", ref nearest)) { s.NearestFirst = nearest; changed = true; }
         var at = plugin.Config.UseAllaganTools;
         if (ImGui.Checkbox("Ask Allagan Tools about saddlebags and retainers", ref at)) { plugin.Config.UseAllaganTools = at; changed = true; }
-        if (plugin.Owner is { } o)
+        if (plugin.Config.UseAllaganTools && plugin.Owner is { } o)
         {
             ImGui.SameLine();
             if (ImGui.SmallButton("Ask now") && o.AskAllagan())
@@ -292,10 +351,10 @@ public sealed class MainWindow : ThemedWindow
         var leveling = plugin.Leveling;
         ImGui.TextUnformatted("Jobs you're leveling:");
         ImGui.SameLine();
-        if (ImGui.SmallButton("all below 100"))
+        if (ImGui.SmallButton("all unlocked below 100"))
         {
             leveling.Clear();
-            foreach (var j in d.Jobs.Where(j => !j.Limited && plugin.Levels.GetValueOrDefault(j.Id) < 100))
+            foreach (var j in d.Jobs.Where(j => !j.Limited && plugin.Levels.GetValueOrDefault(j.Id) is > 0 and < 100))
                 leveling.Add(j.Id);
             changed = true;
         }
@@ -361,7 +420,13 @@ public sealed class MainWindow : ThemedWindow
         var bandNames = GearData.Bands.Select(b => b.ToString()).ToArray();
         ImGui.Combo("Level", ref checkBand, bandNames, bandNames.Length);
         ImGui.Separator();
-        foreach (var line in plugin.RecommendLines(jobs[checkJob], GearData.Bands[checkBand]))
+        var key = (P, jobs[checkJob].Id, GearData.Bands[checkBand]);
+        if (recommendKey != key)
+        {
+            recommendKey = key;
+            recommendLines = plugin.RecommendLines(jobs[checkJob], GearData.Bands[checkBand]).ToList();
+        }
+        foreach (var line in recommendLines)
             ImGui.TextUnformatted(line);
     }
 }

@@ -1,7 +1,7 @@
 <Project Sdk="Dalamud.NET.Sdk/15.0.0">
   <PropertyGroup>
     <Version>0.1.0.0</Version>
-    <Description>Poetics buy plan: which tomestone gear to buy so every job you're leveling has good gear at 50/60/70/80/90/100.</Description>
+    <Description>Poetics buy plan: which tomestone gear to buy so every job you're leveling has good gear at 50/60/70/80/90.</Description>
     <Nullable>enable</Nullable>
   </PropertyGroup>
 </Project>

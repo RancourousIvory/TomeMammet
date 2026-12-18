@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.Json.Serialization;
 
 namespace TomeMammet;
 
@@ -61,10 +62,18 @@ public sealed class GearData
 {
     public string Patch { get; set; } = "";
     public uint PoeticsItemId { get; set; }
+
+    /// <summary>How many Poetics you can hold.</summary>
+    public int PoeticsCap { get; set; } = 2000;
+
+    /// <summary>Halone's Earring: level 1, every job, item level follows yours. No sheet says "this is the leveling earring", so its id is fixed here.</summary>
+    public const uint LevelingEarringId = 52439;
+    public string LevelingEarring { get; set; } = "Halone's Earring";
+
     public List<JobInfo> Jobs { get; set; } = new();
     public List<Offer> Offers { get; set; } = new();
 
-    /// <summary>Gear that can matter: every Poetics piece, plus anything at or above the lowest Poetics item level of a band it can be worn in.</summary>
+    /// <summary>Gear that can matter: every Poetics piece, plus anything at or above the lowest Poetics item level of a band it can be worn in (up to the last level of the band).</summary>
     public Dictionary<uint, GearItem> Items { get; set; } = new();
 
     /// <summary>Items sold for any tomestone (Poetics or otherwise): not raid drops.</summary>
@@ -77,6 +86,20 @@ public sealed class GearData
     public List<string> Problems { get; set; } = new();
 
     public static readonly int[] Bands = [50, 60, 70, 80, 90, 100];
+
+    /// <summary>Is this an item the plugin keeps track of? Planning gear, and the leveling earring.</summary>
+    public bool Relevant(uint id) => id == LevelingEarringId || Items.ContainsKey(id);
+
+    [JsonIgnore] private Dictionary<(Slot, int), List<GearItem>>? drops;
+
+    /// <summary>Gear for this slot and equip level that isn't sold for tomestones or crafted, best first. Grouped once: the plan asks for every 50 and 60 row.</summary>
+    public IReadOnlyList<GearItem> Drops(Slot slot, int level)
+    {
+        drops ??= Items.Values.Where(g => !TomeSold.Contains(g.Id) && !Crafted.Contains(g.Id))
+            .GroupBy(g => (g.Slot, g.Level))
+            .ToDictionary(g => g.Key, g => g.OrderByDescending(x => x.ILvl).ThenBy(x => x.Id).ToList());
+        return drops.TryGetValue((slot, level), out var l) ? l : [];
+    }
 
     public GearItem? Item(uint id) => Items.GetValueOrDefault(id);
     public JobInfo? Job(uint id) => Jobs.FirstOrDefault(j => j.Id == id);

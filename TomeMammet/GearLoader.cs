@@ -27,7 +27,7 @@ public sealed class DalamudSheets(Dalamud.Plugin.Services.IDataManager data) : I
 #endif
 
 /// <summary>
-/// Builds <see cref="GearData"/> from the game's sheets. Nothing is hard-coded: the Poetics currency comes from
+/// Builds <see cref="GearData"/> from the game's sheets, with no item or shop lists of its own: the Poetics currency comes from
 /// TomestonesItem, the shops from SpecialShop (tomestone shops that charge it and that an NPC actually opens), and
 /// the vendors from ENpcBase and Level.
 /// </summary>
@@ -58,9 +58,17 @@ public static class GearLoader
         }
         if (d.PoeticsItemId == 0)
             d.Problems.Add("TomestonesItem: no row maps to Tomestones 1 (Poetics)");
+        else if (items.TryGetRow(d.PoeticsItemId, out var poetics) && poetics.StackSize > 0)
+            d.PoeticsCap = (int)poetics.StackSize;
+        if (items.TryGetRow(GearData.LevelingEarringId, out var earring) && !earring.Name.IsEmpty)
+            d.LevelingEarring = earring.Name.ToString();
 
         LoadJobs(sheets, d);
-        var vendors = FindVendors(sheets);
+        // Only the NPCs behind shops that take Poetics matter; placing every shop's NPC would read far more layouts.
+        var poeticsShops = sheets.Sheet<SpecialShop>()
+            .Where(x => x.UseCurrencyType == TomestoneCurrency && x.Item.Any(e => e.ItemCosts.Any(c => c.CurrencyCost > 0 && c.ItemCost.RowId == PoeticsSlot)))
+            .Select(x => x.RowId).ToHashSet();
+        var vendors = FindVendors(sheets, poeticsShops, d.Problems);
 
         // Shops: every tomestone shop (for TomeSold), and the Poetics gear lines sold by an NPC.
         var poeticsItems = new HashSet<uint>();
@@ -145,13 +153,14 @@ public static class GearLoader
             if (Make(items.GetRow(id)) is { } g)
                 d.Items[id] = g;
 
-        // Lowest Poetics item level per band: anything below it can't stand in for a Poetics piece.
+        // Lowest Poetics item level per band: anything below it can't stand in for a Poetics piece. Gear with an equip
+        // level inside the band counts too: a job partway through the band can wear it.
         var floor = GearData.Bands.ToDictionary(b => b, b => d.OffersAt(b).Select(x => x.Item.ILvl).DefaultIfEmpty(int.MaxValue).Min());
         foreach (var it in items)
         {
             if (it.LevelEquip < 50 || d.Items.ContainsKey(it.RowId) || it.Name.IsEmpty)
                 continue;
-            var ok = GearData.Bands.Any(b => b >= it.LevelEquip && it.LevelItem.RowId >= floor[b]);
+            var ok = GearData.Bands.Any(b => it.LevelEquip < b + 10 && it.LevelItem.RowId >= floor[b]);
             if (ok && Make(it) is { } g && g.Jobs != 0)
                 d.Items[it.RowId] = g;
         }
@@ -191,7 +200,7 @@ public static class GearLoader
     private sealed record Vendor(string Name, string Place);
 
     /// <summary>Which NPC opens each shop, following the indirections the game uses (CustomTalk, TopicSelect, PreHandler).</summary>
-    private static Dictionary<uint, Vendor> FindVendors(ISheets sheets)
+    private static Dictionary<uint, Vendor> FindVendors(ISheets sheets, HashSet<uint> wantedShops, List<string> problems)
     {
         var topic = sheets.Sheet<TopicSelect>();
         var pre = sheets.Sheet<PreHandler>();
@@ -229,6 +238,8 @@ public static class GearLoader
             foreach (var data in npc.ENpcData)
                 foreach (var shop in Expand(data.RowId, 0))
                 {
+                    if (!wantedShops.Contains(shop))
+                        continue;
                     if (!shops.TryGetValue(shop, out var l))
                         shops[shop] = l = new List<uint>();
                     if (!l.Contains(npc.RowId))
@@ -251,6 +262,7 @@ public static class GearLoader
 
         // Newer NPCs have no Level row: find them in the zones' event layouts instead.
         var missing = wanted.Where(n => !places.ContainsKey(n)).ToHashSet();
+        var seen = new HashSet<string>();
         if (missing.Count > 0)
             foreach (var tt in sheets.Sheet<TerritoryType>())
             {
@@ -258,7 +270,19 @@ public static class GearLoader
                 var cut = bg.IndexOf("/level/", StringComparison.Ordinal);
                 if (cut < 0 || !tt.Map.IsValid)
                     continue;
-                var lgb = sheets.File<Lumina.Data.Files.LgbFile>("bg/" + bg[..(cut + 7)] + "planevent.lgb");
+                var path = "bg/" + bg[..(cut + 7)] + "planevent.lgb";
+                if (!seen.Add(path))
+                    continue;
+                Lumina.Data.Files.LgbFile? lgb;
+                try
+                {
+                    lgb = sheets.File<Lumina.Data.Files.LgbFile>(path);
+                }
+                catch (Exception e)
+                {
+                    problems.Add($"{path}: {e.GetType().Name}"); // one unreadable zone shouldn't cost the whole plan
+                    continue;
+                }
                 if (lgb == null)
                     continue;
                 foreach (var layer in lgb.Layers)

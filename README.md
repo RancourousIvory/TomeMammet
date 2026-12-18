@@ -37,12 +37,12 @@ English game clients only, for now. Want another language? [Open an issue](https
 
 ## Install
 
-Tome Mammet isn't in the official Dalamud plugin list. Add its custom repository instead:
+Tome Mammet isn't in the official Dalamud plugin list. Add the Mammet plugins' custom repository instead. One URL covers all of them:
 
 1. In game, type `/xlsettings` and open the **Experimental** tab.
 2. Under **Custom Plugin Repositories**, paste this URL into an empty row, click **+**, tick **Enabled**, and **Save**:
    ```
-   https://raw.githubusercontent.com/RancourousIvory/TomeMammet/main/repo.json
+   https://raw.githubusercontent.com/RancourousIvory/MammetPlugins/main/repo.json
    ```
 3. Type `/xlplugins`, search for **Tome Mammet** and install it. Updates arrive through the plugin installer like any other plugin.
 
@@ -59,7 +59,7 @@ After a rebuild, disable and re-enable the plugin (or turn on auto-reload in the
 
 ## Releasing
 
-Push a version tag such as `v0.1.0.0`. The Release workflow builds the plugin with that version, attaches `latest.zip` to a GitHub release, and updates `repo.json` on `main`.
+Push a version tag such as `v0.1.0.0`. The Release workflow builds the plugin with that version, attaches `latest.zip` to a GitHub release, and updates `repo.json` on `main`. [MammetPlugins](https://github.com/RancourousIvory/MammetPlugins), the repository players install from, picks that up within the hour.
 
 ## Tests
 
